@@ -1019,14 +1019,15 @@ impl SarphatApp {
         match self.current_voice() {
             Some(v) => self.reader.set_voice_only(v),
             None => {
-                if self.model_state == ModelState::Ready {
-                    self.set_error(t("No voice is installed for this model."));
-                    cx.notify();
-                    return;
+                match &self.model_state {
+                    ModelState::Error(e) => self.set_error(e.clone()),
+                    ModelState::Loading(_) => {
+                        // Still loading: start once the voices arrive.
+                        self.autoplay = true;
+                        self.pending_segment = n;
+                    }
+                    _ => self.set_error(t("No voice is installed for this model.")),
                 }
-                // Still loading: start once the voices arrive.
-                self.autoplay = true;
-                self.pending_segment = n;
                 cx.notify();
                 return;
             }
@@ -1210,24 +1211,29 @@ impl SarphatApp {
         self.settings.model_id = spec.id.into();
         let backend = self.backend_for(spec);
         self.voices.clear();
-        if download::is_installed(spec, backend, None) && backend_available(backend).0 {
-            let english = self.record().map(|r| r.english_words).unwrap_or_else(|| "spell".into());
-            let key = ModelKey {
-                model_id: spec.id.into(),
-                backend: Some(backend.into()),
-                options: EngineOptions {
-                    english_words: english_words(&english),
-                    quant: (backend == "gguf").then(|| self.settings.howard_quant.clone()),
-                    ..Default::default()
-                },
-            };
-            // Already loaded with these options: keep it.
-            if self.worker.info().model.as_ref() == Some(&key) {
-                self.voices = self.worker.info().voices;
-                self.model_state = ModelState::Ready;
+        let (avail, why) = backend_available(backend);
+        if download::is_installed(spec, backend, None) {
+            if avail {
+                let english = self.record().map(|r| r.english_words).unwrap_or_else(|| "spell".into());
+                let key = ModelKey {
+                    model_id: spec.id.into(),
+                    backend: Some(backend.into()),
+                    options: EngineOptions {
+                        english_words: english_words(&english),
+                        quant: (backend == "gguf").then(|| self.settings.howard_quant.clone()),
+                        ..Default::default()
+                    },
+                };
+                // Already loaded with these options: keep it.
+                if self.worker.info().model.as_ref() == Some(&key) {
+                    self.voices = self.worker.info().voices;
+                    self.model_state = ModelState::Ready;
+                } else {
+                    self.model_state = ModelState::Loading(tf("Loading %1…", &[spec.display_name]));
+                    let _ = self.worker.set_model(key);
+                }
             } else {
-                self.model_state = ModelState::Loading(tf("Loading %1…", &[spec.display_name]));
-                let _ = self.worker.set_model(key);
+                self.model_state = ModelState::Error(why);
             }
         } else {
             self.model_state = ModelState::Idle;
@@ -1298,6 +1304,9 @@ impl SarphatApp {
         self.preview_player.stop();
         self.preview_player.set_rate(self.player.rate());
         self.preview_player.enqueue(samples, 0, 0.0);
+        if let Some(e) = self.preview_player.output_error() {
+            self.set_error(e);
+        }
     }
 
     pub fn preview_voice(&mut self, voice_id: &str, cx: &mut Context<Self>) {
@@ -1330,6 +1339,9 @@ impl SarphatApp {
                 let data = voice_clip::resample(&data, sr, 24000);
                 self.preview_player.stop();
                 self.preview_player.enqueue(data, 0, 0.0);
+                if let Some(e) = self.preview_player.output_error() {
+                    self.set_error(e);
+                }
             }
         }
     }
@@ -1572,6 +1584,9 @@ impl SarphatApp {
             p.stop();
             p.set_rate(1.0);
             p.enqueue(self.rec.take.clone(), 0, 0.0);
+        }
+        if let Some(e) = p.output_error() {
+            self.rec.error = e;
         }
     }
 

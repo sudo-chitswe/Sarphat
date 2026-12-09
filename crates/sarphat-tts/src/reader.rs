@@ -289,7 +289,11 @@ impl ReaderModel {
         self.lock().buffered_seconds
     }
     pub fn error(&self) -> String {
-        self.lock().error.clone()
+        let e = self.lock().error.clone();
+        if !e.is_empty() {
+            return e;
+        }
+        self.inner.player.output_error().unwrap_or_default()
     }
     pub fn is_paused(&self) -> bool {
         self.inner.player.is_paused()
@@ -621,6 +625,11 @@ impl ReaderModel {
             }
             let pause = if s.seg.pause_after >= PARAGRAPH_PAUSE { st.paragraph_pause } else { s.seg.pause_after };
             player.enqueue(s.samples.as_ref().clone(), s.index(), pause);
+            if let Some(err) = player.output_error() {
+                st.error = err;
+                self.stop_all_locked(st, p);
+                return;
+            }
             st.next_to_queue += 1;
         }
     }

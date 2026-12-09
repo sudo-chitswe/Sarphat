@@ -347,20 +347,12 @@ mod recorder {
             std::thread::Builder::new()
                 .name("recorder".into())
                 .spawn(move || {
-                    let build = || -> Result<(cpal::Stream, u32), String> {
-                        let host = cpal::default_host();
-                        let dev = if device.is_empty() {
-                            None
-                        } else {
-                            host.input_devices().ok().and_then(|mut it| {
-                                it.find(|d| d.description().map(|x| x.name() == device).unwrap_or(false))
-                            })
-                        };
-                        let dev = dev.or_else(|| host.default_input_device()).ok_or("No microphone found.")?;
+                    let open_input = |dev: &cpal::Device| -> Result<(cpal::Stream, u32), String> {
                         let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
                         let ch = cfg.channels() as usize;
                         let rate = cfg.sample_rate();
                         let config: cpal::StreamConfig = cfg.into();
+                        let (level, frames, chunks) = (level.clone(), frames.clone(), chunks.clone());
                         let on_data = move |data: &[f32]| {
                             let mono: Vec<f32> = data.iter().step_by(ch.max(1)).copied().collect();
                             let peak = mono.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -389,6 +381,22 @@ mod recorder {
                         .map_err(|e| e.to_string())?;
                         stream.play().map_err(|e| e.to_string())?;
                         Ok((stream, rate))
+                    };
+                    let build = || -> Result<(cpal::Stream, u32), String> {
+                        let host = cpal::default_host();
+                        if !device.is_empty() {
+                            if let Some(dev) = host.input_devices().ok().and_then(|mut it| {
+                                it.find(|d| d.description().map(|x| x.name() == device).unwrap_or(false))
+                            }) {
+                                return open_input(&dev);
+                            }
+                        }
+                        super::super::open_with_fallback(
+                            host.default_input_device(),
+                            || host.input_devices().into_iter().flatten(),
+                            "No microphone found.",
+                            open_input,
+                        )
                     };
                     match build() {
                         Ok((s, rate)) => {

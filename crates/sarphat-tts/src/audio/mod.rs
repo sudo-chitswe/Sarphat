@@ -81,3 +81,97 @@ pub fn resample_linear(x: &[f32], from: u32, to: u32) -> Vec<f32> {
         })
         .collect()
 }
+
+/// Rank fallback cpal devices when the default device cannot be opened.
+/// On Linux with PipeWire-Pulse / PulseAudio (without `pipewire-alsa`), ALSA's
+/// `default` often tries `dmix` and fails while `pipewire` or `pulse` works.
+#[cfg(any(feature = "device", test))]
+pub(crate) fn classify_fallback_device(driver: &str, name: &str) -> Option<u8> {
+    if matches!(
+        driver,
+        "default"
+            | "null"
+            | "oss"
+            | "jack"
+            | "dmix"
+            | "speex"
+            | "lavrate"
+            | "samplerate"
+            | "speexrate"
+            | "upmix"
+            | "vdownmix"
+            | "a52"
+    ) || driver.starts_with("hw:")
+        || driver.starts_with("dmix:")
+        || driver.starts_with("surround")
+        || driver.starts_with("usbstream:")
+        || name.eq_ignore_ascii_case("default")
+    {
+        return None;
+    }
+    if driver == "pipewire" || name.eq_ignore_ascii_case("PipeWire Sound Server") {
+        Some(0)
+    } else if driver == "pulse" || name.eq_ignore_ascii_case("PulseAudio Sound Server") {
+        Some(1)
+    } else if driver == "sysdefault" || driver.starts_with("sysdefault:") {
+        Some(2)
+    } else if driver.starts_with("plughw:") {
+        Some(3)
+    } else if driver.starts_with("front:") || driver.starts_with("default:") {
+        Some(4)
+    } else {
+        Some(5)
+    }
+}
+
+#[cfg(feature = "device")]
+pub(crate) fn open_with_fallback<T, I>(
+    default: Option<cpal::Device>,
+    devices: impl FnOnce() -> I,
+    missing_msg: &str,
+    mut open: impl FnMut(&cpal::Device) -> Result<T, String>,
+) -> Result<T, String>
+where
+    I: Iterator<Item = cpal::Device>,
+{
+    use cpal::traits::DeviceTrait;
+    let mut first_err: Option<String> = None;
+    if let Some(dev) = default {
+        match open(&dev) {
+            Ok(v) => return Ok(v),
+            Err(e) => first_err = Some(e),
+        }
+    }
+    let mut candidates: Vec<(u8, cpal::Device)> = devices()
+        .filter_map(|d| {
+            let desc = d.description().ok()?;
+            classify_fallback_device(desc.driver().unwrap_or(""), desc.name()).map(|p| (p, d))
+        })
+        .collect();
+    candidates.sort_by_key(|(p, _)| *p);
+    let mut last_err = None;
+    for (_, dev) in candidates {
+        match open(&dev) {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(first_err.or(last_err).unwrap_or_else(|| missing_msg.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_fallback_device;
+
+    #[test]
+    fn fallback_device_order_prefers_sound_servers_and_skips_virtual_sinks() {
+        assert_eq!(classify_fallback_device("default", "Default Audio Device"), None);
+        assert_eq!(classify_fallback_device("null", "Discard all samples"), None);
+        assert_eq!(classify_fallback_device("dmix:CARD=Generic,DEV=3", "dmix"), None);
+        assert_eq!(classify_fallback_device("hw:CARD=Generic_1,DEV=0", "hw"), None);
+        assert_eq!(classify_fallback_device("pipewire", "PipeWire Sound Server"), Some(0));
+        assert_eq!(classify_fallback_device("pulse", "PulseAudio Sound Server"), Some(1));
+        assert_eq!(classify_fallback_device("sysdefault:CARD=Generic_1", "HD-Audio Generic"), Some(2));
+        assert_eq!(classify_fallback_device("plughw:CARD=Generic_1,DEV=0", "HD-Audio Generic"), Some(3));
+    }
+}

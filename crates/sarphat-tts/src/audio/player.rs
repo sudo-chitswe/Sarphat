@@ -227,19 +227,19 @@ impl SegmentPlayer {
     // ---- control -------------------------------------------------------
 
     pub fn enqueue(&self, samples: Vec<f32>, index: usize, pause_after: f64) {
+        if !self.ensure_stream() {
+            return;
+        }
         let pause = (self.shared.sample_rate as f64 * pause_after) as usize;
         let rate = self.rate();
         let data = render(&samples, pause, rate);
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut st = self.shared.lock();
-            let was_idle = st.queue.is_empty();
-            st.queue.push_back(Item { id, index, original: Arc::new(samples), pause, rate, data, pos: 0 });
-            if was_idle {
-                self.shared.set_current(&mut st, Some(index), false);
-            }
+        let mut st = self.shared.lock();
+        let was_idle = st.queue.is_empty();
+        st.queue.push_back(Item { id, index, original: Arc::new(samples), pause, rate, data, pos: 0 });
+        if was_idle {
+            self.shared.set_current(&mut st, Some(index), false);
         }
-        self.ensure_stream();
     }
 
     pub fn pause(&self) {
@@ -302,21 +302,25 @@ impl SegmentPlayer {
         }
     }
 
-    fn ensure_stream(&self) {
+    fn ensure_stream(&self) -> bool {
         if self.output != Output::Device {
-            return;
+            return true;
         }
         let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         if stream.is_some() {
-            return;
+            return true;
         }
         let shared = self.shared.clone();
         match device::Stream::open(self.shared.sample_rate, move |buf| shared.pull_into(buf)) {
             Ok(s) => {
                 *stream = Some(s);
                 *self.output_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                true
             }
-            Err(e) => *self.output_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e),
+            Err(e) => {
+                *self.output_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                false
+            }
         }
     }
 }
@@ -333,7 +337,7 @@ mod device {
     //! dropping `Stream` ends that thread and closes the device.
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample};
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
 
     pub struct Stream {
         stop: mpsc::Sender<()>,
@@ -384,7 +388,7 @@ mod device {
     }
 
     impl Stream {
-        pub fn open(rate: u32, pull: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Stream, String> {
+        pub fn open(rate: u32, pull: impl Fn(&mut [f32]) + Send + Sync + 'static) -> Result<Stream, String> {
             let (ready_tx, ready_rx) = mpsc::channel();
             let (stop, stop_rx) = mpsc::channel::<()>();
             std::thread::Builder::new()
@@ -405,9 +409,21 @@ mod device {
         }
     }
 
-    fn build(rate: u32, pull: impl FnMut(&mut [f32]) + Send + 'static) -> Result<cpal::Stream, String> {
+    fn build(rate: u32, pull: impl Fn(&mut [f32]) + Send + Sync + 'static) -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or("No audio output device.")?;
+        let pull = Arc::new(pull);
+        super::super::open_with_fallback(
+            host.default_output_device(),
+            || host.output_devices().into_iter().flatten(),
+            "No audio output device.",
+            |device| open_device(device, rate, pull.clone()),
+        )
+    }
+
+    fn open_device<F>(device: &cpal::Device, rate: u32, pull: Arc<F>) -> Result<cpal::Stream, String>
+    where
+        F: Fn(&mut [f32]) + Send + Sync + 'static,
+    {
         let def = device.default_output_config().map_err(|e| e.to_string())?;
         // Ask for the model rate first; otherwise take the device default and resample.
         let want: cpal::SampleRate = rate;
@@ -428,7 +444,7 @@ mod device {
             buffer_size: cpal::BufferSize::Default,
         };
         let rs = Resampler {
-            pull,
+            pull: move |buf: &mut [f32]| pull(buf),
             step: rate as f64 / dev_rate as f64,
             phase: 0.0,
             prev: 0.0,
@@ -437,10 +453,10 @@ mod device {
             at: 256,
         };
         let stream = match def.sample_format() {
-            SampleFormat::F32 => run::<f32, _>(&device, config, rs),
-            SampleFormat::I16 => run::<i16, _>(&device, config, rs),
-            SampleFormat::U16 => run::<u16, _>(&device, config, rs),
-            SampleFormat::I32 => run::<i32, _>(&device, config, rs),
+            SampleFormat::F32 => run::<f32, _>(device, config, rs),
+            SampleFormat::I16 => run::<i16, _>(device, config, rs),
+            SampleFormat::U16 => run::<u16, _>(device, config, rs),
+            SampleFormat::I32 => run::<i32, _>(device, config, rs),
             other => return Err(format!("Unsupported output sample format {other:?}.")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
@@ -479,7 +495,7 @@ mod device {
 mod device {
     pub struct Stream;
     impl Stream {
-        pub fn open(_rate: u32, _pull: impl FnMut(&mut [f32]) + Send + 'static) -> Result<Stream, String> {
+        pub fn open(_rate: u32, _pull: impl Fn(&mut [f32]) + Send + Sync + 'static) -> Result<Stream, String> {
             Err("Built without audio output (the `device` feature).".into())
         }
     }
