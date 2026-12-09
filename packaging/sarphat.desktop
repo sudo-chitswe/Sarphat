@@ -7,3 +7,4 @@ Icon=sarphat
 Terminal=false
 Categories=AudioVideo;Audio;Education;
 MimeType=application/epub+zip;
+StartupWMClass=app.myanmars.sarphat

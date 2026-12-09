@@ -104,7 +104,7 @@ PLIST
     out="$dist/Sarphat"
     mkdir -p "$out"
     cp "$rel/sarphat" "$out/Sarphat"
-    cp "$here/sarphat.desktop" "$out/sarphat.desktop"
+    cp "$here/sarphat.desktop" "$out/$bundle_id.desktop"
     cp "$here/icon.png" "$out/sarphat.png"
     copy_qwentts "$out/bin"
     (cd "$dist" && tar czf "Sarphat-$version-$name.tar.gz" Sarphat)
@@ -115,9 +115,9 @@ PLIST
     mkdir -p "$pkg/DEBIAN" "$pkg/opt" "$pkg/usr/bin" \
       "$pkg/usr/share/applications" "$pkg/usr/share/icons/hicolor/512x512/apps"
     cp -a "$out" "$pkg/opt/sarphat"
-    rm -f "$pkg/opt/sarphat/sarphat.desktop" "$pkg/opt/sarphat/sarphat.png"
+    rm -f "$pkg/opt/sarphat/$bundle_id.desktop" "$pkg/opt/sarphat/sarphat.png"
     ln -s /opt/sarphat/Sarphat "$pkg/usr/bin/sarphat"
-    sed 's|^Exec=.*|Exec=/opt/sarphat/Sarphat %F|' "$here/sarphat.desktop" > "$pkg/usr/share/applications/sarphat.desktop"
+    sed 's|^Exec=.*|Exec=/opt/sarphat/Sarphat %F|' "$here/sarphat.desktop" > "$pkg/usr/share/applications/$bundle_id.desktop"
     cp "$here/icon.png" "$pkg/usr/share/icons/hicolor/512x512/apps/sarphat.png"
     # Shared libraries the binaries link to, plus the ones GPUI and audio open at run time.
     shlibs=""
